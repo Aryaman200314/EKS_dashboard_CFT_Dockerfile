@@ -1,0 +1,222 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Create an IAM role for EKS access, attach a read-only inline policy, and optionally add it to all EKS clusters
+  with authentication mode set to either API or API_AND_CONFIG_MAP, and assign AmazonEKSClusterAdminPolicy to it (idempotent).
+  The custom resource handles Create/Update/Delete safely (no orphaned access entries).
+
+Parameters:
+  EksClusterRoleName:
+    Type: String
+    Description: Name of the IAM role to be created for EKS access
+
+  SourceAccountId:
+    Type: String
+    Description: AWS Account ID of the application account
+    AllowedPattern: '^[0-9]{12}$'
+    ConstraintDescription: Must be a valid 12-digit AWS account ID
+
+  EnableAccessEntry:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >
+      Set to 'true' to automatically whitelist the IAM role in all EKS clusters with API or API_AND_CONFIG_MAP auth mode.
+
+Conditions:
+  EnableAccessEntryIsTrue: !Equals [ !Ref EnableAccessEntry, 'true' ]
+
+Resources:
+  # --- Inline policy on the role (ManagedPolicy resource removed) ---
+  EksClusterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref EksClusterRoleName
+      Description: "EKS access role (read-only inline policy)"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub arn:aws:iam::${SourceAccountId}:role/eks-admin-role
+            Action: sts:AssumeRole
+      Path: /
+      Policies:
+        - PolicyName: eks-readonly-inline
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: EKSReadonlyAccess
+                Effect: Allow
+                Action:
+                  - eks:ListClusters
+                  - eks:DescribeCluster
+                  - eks:ListNodegroups
+                  - eks:DescribeNodegroup
+                  - eks:ListAddons
+                  - eks:DescribeAddon
+                  - eks:ListFargateProfiles
+                  - cloudwatch:GetMetricData
+                  - cloudwatch:GetMetricStatistics
+                  - cloudwatch:ListMetrics
+                  - sts:GetCallerIdentity
+                Resource: '*'
+
+  ClusterAccessLambdaRole:
+    Condition: EnableAccessEntryIsTrue
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: AllowEKSAccessEntryUpdate
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - eks:ListClusters
+                  - eks:DescribeCluster
+                  - eks:DescribeAccessEntry
+                  - eks:CreateAccessEntry
+                  - eks:AssociateAccessPolicy
+                  - eks:DisassociateAccessPolicy
+                  - eks:DeleteAccessEntry
+                Resource: '*'
+
+  ClusterAccessHandler:
+    Condition: EnableAccessEntryIsTrue
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub EKSAccessEntryUpdater-${AWS::StackName}
+      Handler: index.handler
+      Runtime: python3.9
+      Timeout: 120
+      Role: !GetAtt ClusterAccessLambdaRole.Arn
+      Code:
+        ZipFile: |
+          import boto3
+          import cfnresponse
+          import botocore
+
+          eks = boto3.client('eks')
+
+          def list_clusters_all():
+            clusters = []
+            token = None
+            while True:
+              kwargs = {}
+              if token:
+                kwargs['nextToken'] = token
+              resp = eks.list_clusters(**kwargs)
+              clusters.extend(resp.get('clusters', []))
+              token = resp.get('nextToken')
+              if not token:
+                break
+            return clusters
+
+          def get_auth_mode(cluster_name):
+            info = eks.describe_cluster(name=cluster_name)['cluster']
+            return info.get('accessConfig', {}).get('authenticationMode', '')
+
+          def access_entry_exists(cluster_name, principal_arn):
+            try:
+              eks.describe_access_entry(clusterName=cluster_name, principalArn=principal_arn)
+              return True
+            except eks.exceptions.ResourceNotFoundException:
+              return False
+
+          def associate_admin_if_needed(cluster_name, principal_arn):
+            # Associate is idempotent; if already associated, EKS won't error.
+            eks.associate_access_policy(
+              clusterName=cluster_name,
+              principalArn=principal_arn,
+              policyArn='arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy',
+              accessScope={'type': 'cluster'}
+            )
+
+          def handler(event, context):
+            try:
+              req_type = event.get('RequestType')
+              principal_arn = event['ResourceProperties']['RoleArn']
+
+              if req_type == 'Delete':
+                # Best-effort cleanup across clusters; ignore not-found to avoid rollback loops.
+                for c in list_clusters_all():
+                  try:
+                    # Disassociate first (won't fail if not associated)
+                    try:
+                      eks.disassociate_access_policy(
+                        clusterName=c,
+                        principalArn=principal_arn,
+                        policyArn='arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy',
+                        accessScope={'type': 'cluster'}
+                      )
+                    except Exception:
+                      pass
+                    # Delete entry if it exists
+                    if access_entry_exists(c, principal_arn):
+                      eks.delete_access_entry(clusterName=c, principalArn=principal_arn)
+                  except Exception as e:
+                    # Log and continue to avoid failing whole delete
+                    print(f"[Delete] cluster={c} error={e}")
+                cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+                return
+
+              # Create / Update
+              for c in list_clusters_all():
+                try:
+                  mode = get_auth_mode(c)
+                  if mode not in ('API', 'API_AND_CONFIG_MAP'):
+                    continue
+
+                  if not access_entry_exists(c, principal_arn):
+                    try:
+                      eks.create_access_entry(
+                        clusterName=c,
+                        principalArn=principal_arn,
+                        type='STANDARD'
+                      )
+                    except eks.exceptions.ResourceInUseException:
+                      # Another run already created it; continue
+                      pass
+                    except botocore.exceptions.ClientError as ce:
+                      if ce.response.get('Error', {}).get('Code') in ('ResourceInUseException',):
+                        pass
+                      else:
+                        raise
+
+                  # Ensure policy association (idempotent)
+                  try:
+                    associate_admin_if_needed(c, principal_arn)
+                  except Exception as e:
+                    # If already associated or minor race, continue
+                    print(f"[Associate] cluster={c} warning={e}")
+
+                except Exception as e:
+                  # Per-cluster protection: continue other clusters
+                  print(f"[Upsert] cluster={c} error={e}")
+                  continue
+
+              cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+            except Exception as e:
+              print(f"Error: {e}")
+              cfnresponse.send(event, context, cfnresponse.FAILED, {"Message": str(e)})
+
+  TriggerAccessEntry:
+    Condition: EnableAccessEntryIsTrue
+    Type: Custom::ClusterAccessEntryTrigger
+    Properties:
+      ServiceToken: !GetAtt ClusterAccessHandler.Arn
+      RoleArn: !GetAtt EksClusterRole.Arn
+
+Outputs:
+  EksRoleArn:
+    Description: ARN of the IAM role created for EKS access
+    Value: !GetAtt EksClusterRole.Arn

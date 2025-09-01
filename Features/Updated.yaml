@@ -1,0 +1,276 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Launches an EC2 instance for FastAPI EKS admin dashboard using Ubuntu 22.04 (from SSM).
+  Uses cfn-hup to regenerate .env and restart app on stack updates.
+
+Parameters:
+  AccountIds:
+    Type: String
+    Description: Comma-separated AWS Account IDs (e.g. 123456789012,234567890123)
+
+  AppVisibility:
+    Type: String
+    Default: Private
+    AllowedValues: [Private, Public]
+    Description: Passed to .env for app logic
+
+  KeyPairName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: EC2 KeyPair for SSH
+
+  Region:
+    Type: String
+    Default: ap-south-1
+    Description: Comma-separated AWS regions (e.g. ap-south-1,us-east-1)
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Target VPC
+
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Target Subnet
+
+  WhitelistedIp1:
+    Type: String
+    Default: ""
+    Description: CIDR for SSH/app (optional)
+
+  WhitelistedIp2:
+    Type: String
+    Default: ""
+    Description: CIDR for SSH/app (optional)
+
+Conditions:
+  UseIp1: !Not [!Equals [!Ref WhitelistedIp1, ""]]
+  UseIp2: !Not [!Equals [!Ref WhitelistedIp2, ""]]
+
+Resources:
+  EKSAdminPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub eks-admin-policy-${AWS::StackName}
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRole
+            Resource: "*"
+          - Effect: Allow
+            Action:
+              - cloudwatch:GetMetricData
+              - cloudwatch:GetMetricStatistics
+              - cloudwatch:ListMetrics
+              - sts:GetCallerIdentity
+              - eks:*
+            Resource: "*"
+
+  EKSAdminRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub eks-admin-role-${AWS::StackName}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Ref EKSAdminPolicy
+
+  EKSAdminInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub eks-admin-profile-${AWS::StackName}
+      Roles:
+        - !Ref EKSAdminRole
+
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow SSH and app access
+      VpcId: !Ref VpcId
+
+  SGIngressSSH1:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: UseIp1
+    Properties:
+      GroupId: !Ref EC2SecurityGroup
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      CidrIp: !Ref WhitelistedIp1
+
+  SGIngressSSH2:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: UseIp2
+    Properties:
+      GroupId: !Ref EC2SecurityGroup
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      CidrIp: !Ref WhitelistedIp2
+
+  SGIngressApp1:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: UseIp1
+    Properties:
+      GroupId: !Ref EC2SecurityGroup
+      IpProtocol: tcp
+      FromPort: 8000
+      ToPort: 8000
+      CidrIp: !Ref WhitelistedIp1
+
+  SGIngressApp2:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: UseIp2
+    Properties:
+      GroupId: !Ref EC2SecurityGroup
+      IpProtocol: tcp
+      FromPort: 8000
+      ToPort: 8000
+      CidrIp: !Ref WhitelistedIp2
+
+  EIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+
+  EIPAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt EIP.AllocationId
+      InstanceId: !Ref EKSAdminInstance
+
+  EKSAdminInstance:
+    Type: AWS::EC2::Instance
+    Metadata:
+      AWS::CloudFormation::Init:
+        config:
+          files:
+            /opt/eks-dashboard/generate_env.sh:
+              content: !Sub |
+                #!/bin/bash
+                cd /home/ubuntu/app
+                echo "ACCOUNT_IDS=${AccountIds}" > .env
+                echo "EKS_ROLE_NAME=EKS-access-role-for-dashboard-custom" >> .env
+                echo "AWS_REGIONS=${Region}" >> .env
+                echo "APP_VISIBILITY=${AppVisibility}" >> .env
+                python3 generate_arns.py
+                sudo systemctl restart fastapi
+              mode: "000755"
+              owner: ubuntu
+              group: ubuntu
+    Properties:
+      ImageId: !Sub "{{resolve:ssm:/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id}}"
+      InstanceType: t3.medium
+      KeyName: !Ref KeyPairName
+      NetworkInterfaces:
+        - AssociatePublicIpAddress: true
+          DeviceIndex: 0
+          GroupSet:
+            - !Ref EC2SecurityGroup
+          SubnetId: !Ref SubnetId
+      IamInstanceProfile: !Ref EKSAdminInstanceProfile
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 16
+            VolumeType: gp3
+            DeleteOnTermination: true
+      Tags:
+        - Key: Name
+          Value: eks-admin-instance
+        - Key: RegionDeployed
+          Value: !Ref "AWS::Region"
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -e
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -y
+          apt-get upgrade -y
+          apt-get install -y unzip git python3 python3-pip python3-venv pkg-config libxml2-dev libxmlsec1-dev libxmlsec1-openssl libxslt1-dev python3-dev net-tools python3-setuptools
+
+          # Install AWS CLI v2
+          curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+          unzip awscliv2.zip
+          ./aws/install
+
+          # Install CloudFormation bootstrap
+          easy_install3 https://s3.amazonaws.com/cloudformation-examples/aws-cfn-bootstrap-latest.tar.gz
+
+          # Clone app
+          cd /home/ubuntu
+          git clone --branch master https://github.com/Aryaman200314/EKS-dashboard_prod.git app
+          cd app
+          python3 -m venv venv
+          source venv/bin/activate
+          pip install --no-binary :all: lxml
+          pip install -r requirements.txt
+
+          # Write ARN generation script
+          cat << 'EOF' > generate_arns.py
+          import os
+          account_ids = os.environ.get("ACCOUNT_IDS", "")
+          role_name = os.environ.get("EKS_ROLE_NAME", "EKS-access-role-for-dashboard-custom")
+          account_arns = []
+          for acct_id in [x.strip() for x in account_ids.split(",") if x.strip()]:
+              arn = f"arn:aws:iam::{acct_id}:role/{role_name}"
+              account_arns.append(arn)
+          with open(".env", "a") as f:
+              f.write(f"AWS_TARGET_ACCOUNTS_ROLES={','.join(account_arns)}\n")
+          EOF
+
+          # Setup systemd for FastAPI
+          cat << 'EOF' > /etc/systemd/system/fastapi.service
+          [Unit]
+          Description=FastAPI Dashboard
+          After=network.target
+          [Service]
+          User=ubuntu
+          WorkingDirectory=/home/ubuntu/app
+          ExecStart=/home/ubuntu/app/venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+
+          systemctl daemon-reexec
+          systemctl daemon-reload
+          systemctl enable fastapi
+          systemctl start fastapi
+
+          # Run cfn-init
+          /usr/local/bin/cfn-init -v --stack ${AWS::StackName} --resource EKSAdminInstance --region ${AWS::Region}
+
+          # Setup cfn-hup
+          mkdir -p /etc/cfn/hooks.d
+          cat <<EOF > /etc/cfn/cfn-hup.conf
+          [main]
+          stack=${AWS::StackId}
+          region=${AWS::Region}
+          interval=5
+          EOF
+
+          cat <<EOF > /etc/cfn/hooks.d/cfn-auto-reloader.conf
+          [cfn-auto-reloader-hook]
+          triggers=post.update
+          path=Resources.EKSAdminInstance.Metadata.AWS::CloudFormation::Init
+          action=/opt/eks-dashboard/generate_env.sh
+          runas=ubuntu
+          EOF
+
+          systemctl enable cfn-hup
+          systemctl start cfn-hup
+
+          chown -R ubuntu:ubuntu /home/ubuntu/app
+
+Outputs:
+  InstanceElasticIp:
+    Description: Elastic IP of the EC2 instance
+    Value: !Ref EIP
+  AppURL:
+    Description: URL to access the dashboard
+    Value: !Sub "http://${EIP}:8000/"

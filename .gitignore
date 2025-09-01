@@ -1,0 +1,5 @@
+Manual-cluster-names.yaml
+Quota-automation-role.yaml
+Test-SCP-SG.yaml
+.env
+EC2-ac.yaml
