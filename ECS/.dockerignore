@@ -1,0 +1,9 @@
+.git
+__pycache__/
+*.pyc
+*.log
+venv/
+.env
+eks_dashboard.db
+.idea/
+.vscode/

@@ -3,12 +3,12 @@
     WORKDIR /app
     COPY requirements.txt .
     RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential pkg-config libxml2-dev libxmlsec1-dev libxmlsec1-openssl libxslt1-dev python3-dev && \
+        build-essential pkg-config libxml2-dev libxmlsec1-dev libxmlsec1-openssl libxslt1-dev python3-dev git && \
         pip install --upgrade pip && \
         pip wheel --no-cache-dir --no-deps -r requirements.txt -w /wheels && \
         rm -rf /var/lib/apt/lists/*
     
-    # ---- AWS CLI layer (copy from official image) ----
+    # ---- AWS CLI layer ----
     FROM amazon/aws-cli:2.17.63 AS awscli
     
     # ---- Runtime stage ----
@@ -19,13 +19,13 @@
         APP_HOME=/app
     WORKDIR $APP_HOME
     
-    # Install system deps needed at runtime
+    # Install runtime deps
     RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates tzdata curl tini \
+        ca-certificates tzdata curl tini git \
         libxml2 libxmlsec1 libxmlsec1-openssl libxslt1.1 && \
         rm -rf /var/lib/apt/lists/*
     
-    # Copy AWS CLI v2
+    # Copy AWS CLI
     COPY --from=awscli /usr/local/aws-cli/ /usr/local/aws-cli/
     RUN ln -s /usr/local/aws-cli/v2/current/bin/aws /usr/local/bin/aws
     
@@ -33,14 +33,14 @@
     COPY --from=build /wheels /wheels
     RUN pip install --no-cache-dir /wheels/* && rm -rf /wheels
     
-    # Copy app source
-    COPY . $APP_HOME
+    # Clone source code (always fresh copy)
+    RUN git clone --branch master https://github.com/Aryaman200314/EKS-dashboard_prod.git $APP_HOME
     
     # Copy entrypoint script
     COPY entrypoint.sh /entrypoint.sh
     RUN chmod +x /entrypoint.sh
     
-    # Use non-root user
+    # Non-root user
     RUN useradd -m appuser && chown -R appuser:appuser $APP_HOME
     USER appuser
     

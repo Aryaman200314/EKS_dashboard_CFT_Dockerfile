@@ -10,8 +10,8 @@ mv .env.tmp .env || true
 
 echo "ACCOUNT_IDS=${ACCOUNT_IDS:-}" >> .env
 echo "EKS_ROLE_NAME=${EKS_ROLE_NAME:-EKS-access-role-for-dashboard-custom}" >> .env
-echo "AWS_REGIONS=${AWS_REGIONS:-ap-south-1}" >> .env
-echo "APP_VISIBILITY=${APP_VISIBILITY:-Private}" >> .env
+echo "AWS_REGIONS=${AWS_REGIONS:-us-east-1}" >> .env
+echo "APP_VISIBILITY=${APP_VISIBILITY:-Public}" >> .env
 
 # Derive AWS_TARGET_ACCOUNTS_ROLES from ACCOUNT_IDS + EKS_ROLE_NAME
 python - <<'PY'
